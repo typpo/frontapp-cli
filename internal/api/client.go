@@ -7,8 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -24,6 +29,14 @@ const (
 )
 
 var errWriterRequired = errors.New("writer is required")
+
+type requestBodyBuilder func() (io.Reader, string, error)
+
+// MultipartFile represents a file uploaded as part of a multipart request.
+type MultipartFile struct {
+	FieldName string
+	Path      string
+}
 
 // enrichErrorWithContext adds resource context to API errors for better error messages.
 func enrichErrorWithContext(err error, id, expectedResource string) error {
@@ -81,6 +94,23 @@ func NewClientFromAuth(clientName, email string) (*Client, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte, out interface{}) error {
+	var bodyBuilder requestBodyBuilder
+	if body != nil {
+		bodyBuilder = func() (io.Reader, string, error) {
+			return bytes.NewReader(body), ContentType, nil
+		}
+	}
+
+	return c.doWithBodyBuilder(ctx, method, path, bodyBuilder, out)
+}
+
+func (c *Client) doWithBodyBuilder(
+	ctx context.Context,
+	method string,
+	path string,
+	bodyBuilder requestBodyBuilder,
+	out interface{},
+) error {
 	reqURL := c.baseURL + path
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -90,9 +120,17 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out i
 			}
 		}
 
-		var bodyReader io.Reader
-		if body != nil {
-			bodyReader = bytes.NewReader(body)
+		var (
+			bodyReader  io.Reader
+			contentType string
+		)
+
+		if bodyBuilder != nil {
+			var err error
+			bodyReader, contentType, err = bodyBuilder()
+			if err != nil {
+				return err
+			}
 		}
 
 		req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
@@ -110,8 +148,8 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out i
 		req.Header.Set("User-Agent", UserAgent)
 		req.Header.Set("Accept", ContentType)
 
-		if body != nil {
-			req.Header.Set("Content-Type", ContentType)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
 
 		resp, err := c.httpClient.Do(req)
@@ -215,6 +253,17 @@ func (c *Client) Post(ctx context.Context, path string, body interface{}, out in
 	return c.do(ctx, http.MethodPost, path, bodyBytes, out)
 }
 
+// PostMultipart performs a POST request with multipart/form-data.
+func (c *Client) PostMultipart(
+	ctx context.Context,
+	path string,
+	fields map[string]any,
+	files []MultipartFile,
+	out interface{},
+) error {
+	return c.doWithBodyBuilder(ctx, http.MethodPost, path, multipartBodyBuilder(fields, files), out)
+}
+
 // Patch performs a PATCH request.
 func (c *Client) Patch(ctx context.Context, path string, body interface{}, out interface{}) error {
 	var bodyBytes []byte
@@ -229,6 +278,17 @@ func (c *Client) Patch(ctx context.Context, path string, body interface{}, out i
 	}
 
 	return c.do(ctx, http.MethodPatch, path, bodyBytes, out)
+}
+
+// PatchMultipart performs a PATCH request with multipart/form-data.
+func (c *Client) PatchMultipart(
+	ctx context.Context,
+	path string,
+	fields map[string]any,
+	files []MultipartFile,
+	out interface{},
+) error {
+	return c.doWithBodyBuilder(ctx, http.MethodPatch, path, multipartBodyBuilder(fields, files), out)
 }
 
 // Delete performs a DELETE request.
@@ -334,6 +394,168 @@ func (c *Client) Download(ctx context.Context, path string, w io.Writer) error {
 		Message:    "unauthorized",
 		Details:    "token may be expired; try logging in again",
 	}
+}
+
+func multipartBodyBuilder(fields map[string]any, files []MultipartFile) requestBodyBuilder {
+	return func() (io.Reader, string, error) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+
+		if err := writeMultipartFields(writer, fields); err != nil {
+			return nil, "", err
+		}
+
+		for _, file := range files {
+			if err := writeMultipartFile(writer, file); err != nil {
+				return nil, "", err
+			}
+		}
+
+		if err := writer.Close(); err != nil {
+			return nil, "", fmt.Errorf("close multipart body: %w", err)
+		}
+
+		return bytes.NewReader(body.Bytes()), writer.FormDataContentType(), nil
+	}
+}
+
+func writeMultipartFields(writer *multipart.Writer, fields map[string]any) error {
+	if len(fields) == 0 {
+		return nil
+	}
+
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if err := writeMultipartValue(writer, key, fields[key]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func writeMultipartValue(writer *multipart.Writer, name string, value any) error {
+	if value == nil {
+		return nil
+	}
+
+	switch v := value.(type) {
+	case string:
+		return writer.WriteField(name, v)
+	case bool:
+		return writer.WriteField(name, strconv.FormatBool(v))
+	case []string:
+		for _, item := range v {
+			if err := writeMultipartValue(writer, name+"[]", item); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	case []any:
+		for _, item := range v {
+			if err := writeMultipartValue(writer, name+"[]", item); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+
+		sort.Strings(keys)
+
+		for _, key := range keys {
+			if err := writeMultipartValue(writer, name+"["+key+"]", v[key]); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	case map[string]string:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+
+		sort.Strings(keys)
+
+		for _, key := range keys {
+			if err := writeMultipartValue(writer, name+"["+key+"]", v[key]); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	rv := reflect.ValueOf(value)
+	if !rv.IsValid() {
+		return nil
+	}
+
+	switch rv.Kind() {
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return nil
+		}
+
+		return writeMultipartValue(writer, name, rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < rv.Len(); i++ {
+			if err := writeMultipartValue(writer, name+"[]", rv.Index(i).Interface()); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return writer.WriteField(name, strconv.FormatInt(rv.Int(), 10))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return writer.WriteField(name, strconv.FormatUint(rv.Uint(), 10))
+	case reflect.Float32, reflect.Float64:
+		return writer.WriteField(name, strconv.FormatFloat(rv.Float(), 'f', -1, 64))
+	}
+
+	return writer.WriteField(name, fmt.Sprint(value))
+}
+
+func writeMultipartFile(writer *multipart.Writer, file MultipartFile) error {
+	fieldName := strings.TrimSpace(file.FieldName)
+	if fieldName == "" {
+		return fmt.Errorf("multipart file field name is required")
+	}
+
+	path := strings.TrimSpace(file.Path)
+	if path == "" {
+		return fmt.Errorf("multipart file path is required")
+	}
+
+	f, err := os.Open(path) //nolint:gosec // User explicitly selected the file path.
+	if err != nil {
+		return fmt.Errorf("open multipart file %q: %w", path, err)
+	}
+	defer f.Close()
+
+	part, err := writer.CreateFormFile(fieldName, filepath.Base(path))
+	if err != nil {
+		return fmt.Errorf("create multipart form file %q: %w", path, err)
+	}
+
+	if _, err := io.Copy(part, f); err != nil {
+		return fmt.Errorf("copy multipart file %q: %w", path, err)
+	}
+
+	return nil
 }
 
 // Me returns the authenticated user's info.

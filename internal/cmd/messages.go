@@ -100,11 +100,12 @@ func (c *MsgGetCmd) Run(flags *RootFlags) error {
 }
 
 type MsgSendCmd struct {
-	Channel  string `required:"" help:"Channel ID to send from"`
-	To       string `required:"" help:"Recipient address"`
-	Subject  string `help:"Message subject"`
-	Body     string `help:"Message body"`
-	BodyFile string `help:"Read body from file" type:"existingfile"`
+	Channel    string   `required:"" help:"Channel ID to send from"`
+	To         string   `required:"" help:"Recipient address"`
+	Subject    string   `help:"Message subject"`
+	Body       string   `help:"Message body"`
+	BodyFile   string   `help:"Read body from file" type:"existingfile"`
+	Attachment []string `help:"Attachment file to upload" type:"existingfile"`
 }
 
 func (c *MsgSendCmd) Run(flags *RootFlags) error {
@@ -120,14 +121,9 @@ func (c *MsgSendCmd) Run(flags *RootFlags) error {
 		return err
 	}
 
-	body := c.Body
-	if c.BodyFile != "" {
-		data, err := os.ReadFile(c.BodyFile)
-		if err != nil {
-			return fmt.Errorf("read body file: %w", err)
-		}
-
-		body = string(data)
+	body, err := loadBody(c.Body, c.BodyFile)
+	if err != nil {
+		return err
 	}
 
 	if body == "" {
@@ -144,7 +140,14 @@ func (c *MsgSendCmd) Run(flags *RootFlags) error {
 	}
 
 	var result map[string]any
-	if err := client.Post(ctx, fmt.Sprintf("/channels/%s/messages", c.Channel), req, &result); err != nil {
+	if err := postWithAttachments(
+		ctx,
+		client,
+		fmt.Sprintf("/channels/%s/messages", c.Channel),
+		req,
+		c.Attachment,
+		&result,
+	); err != nil {
 		fmt.Fprint(os.Stderr, errfmt.Format(err))
 
 		return err
@@ -160,10 +163,11 @@ func (c *MsgSendCmd) Run(flags *RootFlags) error {
 }
 
 type MsgReplyCmd struct {
-	ConvID    string `arg:"" help:"Conversation ID to reply to"`
-	Body      string `help:"Reply body"`
-	BodyFile  string `help:"Read body from file" type:"existingfile"`
-	InReplyTo string `help:"Message ID to reply to (for threading)"`
+	ConvID     string   `arg:"" help:"Conversation ID to reply to"`
+	Body       string   `help:"Reply body"`
+	BodyFile   string   `help:"Read body from file" type:"existingfile"`
+	InReplyTo  string   `help:"Message ID to reply to (for threading)"`
+	Attachment []string `help:"Attachment file to upload" type:"existingfile"`
 }
 
 func (c *MsgReplyCmd) Run(flags *RootFlags) error {
@@ -179,14 +183,9 @@ func (c *MsgReplyCmd) Run(flags *RootFlags) error {
 		return err
 	}
 
-	body := c.Body
-	if c.BodyFile != "" {
-		data, err := os.ReadFile(c.BodyFile)
-		if err != nil {
-			return fmt.Errorf("read body file: %w", err)
-		}
-
-		body = string(data)
+	body, err := loadBody(c.Body, c.BodyFile)
+	if err != nil {
+		return err
 	}
 
 	if body == "" {
@@ -203,7 +202,14 @@ func (c *MsgReplyCmd) Run(flags *RootFlags) error {
 	}
 
 	var result map[string]any
-	if err := client.Post(ctx, fmt.Sprintf("/conversations/%s/messages", c.ConvID), req, &result); err != nil {
+	if err := postWithAttachments(
+		ctx,
+		client,
+		fmt.Sprintf("/conversations/%s/messages", c.ConvID),
+		req,
+		c.Attachment,
+		&result,
+	); err != nil {
 		fmt.Fprint(os.Stderr, errfmt.Format(err))
 
 		return err

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1090,6 +1091,253 @@ func TestDraftCreateReturnsPartialSuccessErrorWhenConversationUpdateFails(t *tes
 	if !strings.Contains(err.Error(), "draft created: msg_draft_123") ||
 		!strings.Contains(err.Error(), "conversation: cnv_999") {
 		t.Fatalf("expected partial success details in error, got %v", err)
+	}
+}
+
+func TestDraftCreateUploadsAttachments(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	attachmentPath := filepath.Join(t.TempDir(), "proposal.txt")
+	if err := os.WriteFile(attachmentPath, []byte("draft attachment"), 0o600); err != nil {
+		t.Fatalf("write attachment: %v", err)
+	}
+
+	var (
+		gotPostPath     string
+		gotPostType     string
+		gotPatchPath    string
+		gotMultipart    map[string][]string
+		gotFilename     string
+		gotAttachment   string
+		gotConversation map[string]any
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/channels/cha_v4x/drafts":
+			gotPostPath = r.URL.Path
+			gotPostType = r.Header.Get("Content-Type")
+
+			if err := r.ParseMultipartForm(32 << 20); err != nil {
+				t.Fatalf("parse multipart form: %v", err)
+			}
+
+			gotMultipart = r.MultipartForm.Value
+
+			files := r.MultipartForm.File["attachments[]"]
+			if len(files) != 1 {
+				t.Fatalf("expected one attachment, got %d", len(files))
+			}
+
+			gotFilename = files[0].Filename
+
+			f, err := files[0].Open()
+			if err != nil {
+				t.Fatalf("open uploaded attachment: %v", err)
+			}
+			defer f.Close()
+
+			data, err := io.ReadAll(f)
+			if err != nil {
+				t.Fatalf("read uploaded attachment: %v", err)
+			}
+
+			gotAttachment = string(data)
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"id":"msg_draft_123",
+				"type":"email",
+				"is_inbound":false,
+				"draft_mode":"private",
+				"version":"draft-ver-123",
+				"created_at":1710000000,
+				"body":"hello world",
+				"text":"hello world",
+				"_links":{"related":{"conversation":"https://api2.frontapp.com/conversations/cnv_456"}}
+			}`)
+		case "/conversations/cnv_456":
+			gotPatchPath = r.URL.Path
+
+			if err := json.NewDecoder(r.Body).Decode(&gotConversation); err != nil {
+				t.Fatalf("decode conversation patch: %v", err)
+			}
+
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	old := newClientFromAuth
+	newClientFromAuth = func(_, _ string) (*api.Client, error) {
+		return api.NewClientWithBaseURL(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}), srv.URL), nil
+	}
+	t.Cleanup(func() { newClientFromAuth = old })
+
+	restoreStdout := captureFile(t, &os.Stdout)
+
+	cmd := DraftCreateCmd{
+		Channel:    "cha_v4x",
+		To:         "alice@example.com",
+		Body:       "hello world",
+		Author:     "tea_author",
+		Inbox:      "inb_team",
+		Attachment: []string{attachmentPath},
+	}
+
+	if err := cmd.Run(&RootFlags{Account: "test@example.com"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	stdout := restoreStdout()
+
+	if gotPostPath != "/channels/cha_v4x/drafts" {
+		t.Fatalf("expected draft post path, got %s", gotPostPath)
+	}
+
+	if !strings.HasPrefix(gotPostType, "multipart/form-data;") {
+		t.Fatalf("expected multipart content type, got %q", gotPostType)
+	}
+
+	if gotMultipart["author_id"][0] != "tea_author" {
+		t.Fatalf("expected author_id field, got %#v", gotMultipart["author_id"])
+	}
+
+	if gotMultipart["body"][0] != "hello world" {
+		t.Fatalf("expected body field, got %#v", gotMultipart["body"])
+	}
+
+	if gotMultipart["to[]"][0] != "alice@example.com" {
+		t.Fatalf("expected to[] field, got %#v", gotMultipart["to[]"])
+	}
+
+	if gotFilename != "proposal.txt" {
+		t.Fatalf("expected uploaded filename proposal.txt, got %q", gotFilename)
+	}
+
+	if gotAttachment != "draft attachment" {
+		t.Fatalf("expected uploaded attachment contents, got %q", gotAttachment)
+	}
+
+	if gotPatchPath != "/conversations/cnv_456" {
+		t.Fatalf("expected conversation patch, got %s", gotPatchPath)
+	}
+
+	if gotConversation["inbox_id"] != "inb_team" {
+		t.Fatalf("expected inbox patch, got %#v", gotConversation["inbox_id"])
+	}
+
+	if !strings.Contains(stdout, "Draft created: msg_draft_123") {
+		t.Fatalf("expected success output, got %q", stdout)
+	}
+}
+
+func TestDraftUpdateUploadsAttachments(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	attachmentPath := filepath.Join(t.TempDir(), "revision.txt")
+	if err := os.WriteFile(attachmentPath, []byte("updated attachment"), 0o600); err != nil {
+		t.Fatalf("write attachment: %v", err)
+	}
+
+	var (
+		gotPath        string
+		gotContentType string
+		gotValues      map[string][]string
+		gotFilename    string
+		gotAttachment  string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			t.Fatalf("parse multipart form: %v", err)
+		}
+
+		gotValues = r.MultipartForm.Value
+
+		files := r.MultipartForm.File["attachments[]"]
+		if len(files) != 1 {
+			t.Fatalf("expected one attachment, got %d", len(files))
+		}
+
+		gotFilename = files[0].Filename
+
+		f, err := files[0].Open()
+		if err != nil {
+			t.Fatalf("open uploaded attachment: %v", err)
+		}
+		defer f.Close()
+
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("read uploaded attachment: %v", err)
+		}
+
+		gotAttachment = string(data)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"id":"msg_draft_123",
+			"draft_mode":"shared",
+			"version":"draft-ver-456",
+			"created_at":1710000000,
+			"body":"Updated draft"
+		}`)
+	}))
+	defer srv.Close()
+
+	old := newClientFromAuth
+	newClientFromAuth = func(_, _ string) (*api.Client, error) {
+		return api.NewClientWithBaseURL(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}), srv.URL), nil
+	}
+	t.Cleanup(func() { newClientFromAuth = old })
+
+	restoreStdout := captureFile(t, &os.Stdout)
+
+	cmd := DraftUpdateCmd{
+		ID:           "msg_draft_123",
+		Body:         "Updated draft",
+		Attachment:   []string{attachmentPath},
+		DraftVersion: "draft-ver-123",
+	}
+
+	if err := cmd.Run(&RootFlags{Account: "test@example.com"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	stdout := restoreStdout()
+
+	if gotPath != "/drafts/msg_draft_123" {
+		t.Fatalf("expected patch path, got %s", gotPath)
+	}
+
+	if !strings.HasPrefix(gotContentType, "multipart/form-data;") {
+		t.Fatalf("expected multipart content type, got %q", gotContentType)
+	}
+
+	if gotValues["version"][0] != "draft-ver-123" {
+		t.Fatalf("expected version field, got %#v", gotValues["version"])
+	}
+
+	if gotValues["body"][0] != "Updated draft" {
+		t.Fatalf("expected body field, got %#v", gotValues["body"])
+	}
+
+	if gotFilename != "revision.txt" {
+		t.Fatalf("expected uploaded filename revision.txt, got %q", gotFilename)
+	}
+
+	if gotAttachment != "updated attachment" {
+		t.Fatalf("expected uploaded attachment contents, got %q", gotAttachment)
+	}
+
+	if !strings.Contains(stdout, "Draft updated (new version: draft-ver-456)") {
+		t.Fatalf("expected success output, got %q", stdout)
 	}
 }
 

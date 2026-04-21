@@ -27,18 +27,19 @@ type DraftCmd struct {
 }
 
 type DraftCreateCmd struct {
-	ConvID           string `arg:"" help:"Conversation ID (for reply drafts)" optional:""`
-	Channel          string `help:"Channel ID (for new message drafts)"`
-	To               string `help:"Recipient (for new message drafts)"`
-	Author           string `help:"Teammate ID to create the draft as"`
-	Inbox            string `help:"Inbox ID to move the draft conversation to"`
-	Assignee         string `help:"Teammate ID to assign the draft conversation to (defaults to --author)"`
-	Mode             string `help:"Draft mode: private or shared" default:"private"`
-	DefaultSignature bool   `help:"Add the teammate's default signature" default:"true" negatable:""`
-	Signature        string `help:"Explicit signature ID to attach"`
-	Subject          string `help:"Draft subject"`
-	Body             string `help:"Draft body"`
-	BodyFile         string `help:"Read body from file" type:"existingfile"`
+	ConvID           string   `arg:"" help:"Conversation ID (for reply drafts)" optional:""`
+	Channel          string   `help:"Channel ID (for new message drafts)"`
+	To               string   `help:"Recipient (for new message drafts)"`
+	Author           string   `help:"Teammate ID to create the draft as"`
+	Inbox            string   `help:"Inbox ID to move the draft conversation to"`
+	Assignee         string   `help:"Teammate ID to assign the draft conversation to (defaults to --author)"`
+	Mode             string   `help:"Draft mode: private or shared" default:"private"`
+	DefaultSignature bool     `help:"Add the teammate's default signature" default:"true" negatable:""`
+	Signature        string   `help:"Explicit signature ID to attach"`
+	Subject          string   `help:"Draft subject"`
+	Body             string   `help:"Draft body"`
+	BodyFile         string   `help:"Read body from file" type:"existingfile"`
+	Attachment       []string `help:"Attachment file to upload" type:"existingfile"`
 }
 
 func (c *DraftCreateCmd) Run(flags *RootFlags) error {
@@ -71,15 +72,9 @@ func (c *DraftCreateCmd) Run(flags *RootFlags) error {
 		return err
 	}
 
-	body := c.Body
-	if c.BodyFile != "" {
-		var data []byte
-		data, err = os.ReadFile(c.BodyFile)
-		if err != nil {
-			return fmt.Errorf("read body file: %w", err)
-		}
-
-		body = string(data)
+	body, err := loadBody(c.Body, c.BodyFile)
+	if err != nil {
+		return err
 	}
 
 	req := map[string]any{
@@ -113,7 +108,7 @@ func (c *DraftCreateCmd) Run(flags *RootFlags) error {
 	}
 
 	var result api.DraftMessage
-	err = client.Post(ctx, createPath, req, &result)
+	err = postWithAttachments(ctx, client, createPath, req, c.Attachment, &result)
 	if err != nil {
 		fmt.Fprint(os.Stderr, errfmt.Format(err))
 
@@ -251,11 +246,12 @@ func (c *DraftGetCmd) Run(flags *RootFlags) error {
 }
 
 type DraftUpdateCmd struct {
-	ID           string `arg:"" help:"Draft ID"`
-	Body         string `help:"New body"`
-	BodyFile     string `help:"Read body from file" type:"existingfile"`
-	Subject      string `help:"New subject"`
-	DraftVersion string `required:"" name:"draft-version" help:"Current version token (for optimistic locking)"`
+	ID           string   `arg:"" help:"Draft ID"`
+	Body         string   `help:"New body"`
+	BodyFile     string   `help:"Read body from file" type:"existingfile"`
+	Subject      string   `help:"New subject"`
+	DraftVersion string   `required:"" name:"draft-version" help:"Current version token (for optimistic locking)"`
+	Attachment   []string `help:"Attachment file to upload" type:"existingfile"`
 }
 
 func (c *DraftUpdateCmd) Run(flags *RootFlags) error {
@@ -271,14 +267,9 @@ func (c *DraftUpdateCmd) Run(flags *RootFlags) error {
 		return err
 	}
 
-	body := c.Body
-	if c.BodyFile != "" {
-		data, err := os.ReadFile(c.BodyFile)
-		if err != nil {
-			return fmt.Errorf("read body file: %w", err)
-		}
-
-		body = string(data)
+	body, err := loadBody(c.Body, c.BodyFile)
+	if err != nil {
+		return err
 	}
 
 	req := map[string]any{
@@ -294,7 +285,7 @@ func (c *DraftUpdateCmd) Run(flags *RootFlags) error {
 	}
 
 	var result api.DraftMessage
-	if err := client.Patch(ctx, "/drafts/"+c.ID, req, &result); err != nil {
+	if err := patchWithAttachments(ctx, client, "/drafts/"+c.ID, req, c.Attachment, &result); err != nil {
 		fmt.Fprint(os.Stderr, errfmt.Format(err))
 
 		return err

@@ -277,10 +277,12 @@ frontcli msg get msg_xxx --raw          # Show raw HTML body
 # Send new message
 frontcli msg send --channel cha_xxx --to user@example.com --subject "Hello" --body "Message body"
 frontcli msg send --channel cha_xxx --to user@example.com --body-file ./message.txt
+frontcli msg send --channel cha_xxx --to user@example.com --body "See attached" --attachment ./quote.pdf --attachment ./terms.txt
 
 # Reply to conversation
 frontcli msg reply cnv_xxx --body "Thanks for reaching out"
 frontcli msg reply cnv_xxx --body-file ./reply.txt
+frontcli msg reply cnv_xxx --body "Attached the invoice" --attachment ./invoice.pdf
 
 # List attachments
 frontcli msg attachments msg_xxx
@@ -303,6 +305,7 @@ frontcli drafts create cnv_xxx --author tea_xxx --inbox inb_xxx --signature sig_
 
 # Create draft (new message via channel)
 frontcli drafts create --channel cha_xxx --to user@example.com --author tea_xxx --inbox inb_xxx --body "Draft message"
+frontcli drafts create --channel cha_xxx --to user@example.com --author tea_xxx --inbox inb_xxx --body "Draft message" --attachment ./proposal.pdf
 
 # Create shared draft and assign to a different teammate
 frontcli drafts create --channel cha_xxx --to user@example.com --author tea_xxx --inbox inb_xxx --assignee tea_yyy --mode shared --body "Shared draft"
@@ -315,6 +318,7 @@ frontcli drafts get dra_xxx
 
 # Update draft (optimistic locking with version)
 frontcli drafts update dra_xxx --body "Updated draft" --draft-version draft-ver-123
+frontcli drafts update dra_xxx --body "Updated draft" --draft-version draft-ver-123 --attachment ./revised-proposal.pdf
 
 # Delete draft
 frontcli drafts delete dra_xxx --draft-version draft-ver-123
